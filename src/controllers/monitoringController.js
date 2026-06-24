@@ -37,7 +37,7 @@ function startSession(req, res) {
   // PostgreSQL: gunakan RETURNING untuk mendapatkan id yang baru dibuat
   const query = `
     INSERT INTO service_sessions (id_teller, waktu_mulai, metode_input, status_selesai)
-    VALUES ($1, NOW(), 'camera', 0)
+    VALUES ($1, NOW(), 'camera', false)
     RETURNING id_transaksi
   `;
 
@@ -82,8 +82,8 @@ function stopSession(req, res) {
     UPDATE service_sessions
     SET waktu_selesai   = NOW(),
         durasi_layanan  = EXTRACT(EPOCH FROM (NOW() - waktu_mulai))::int,
-        status_selesai  = 1
-    WHERE id_transaksi = $1 AND status_selesai = 0
+        status_selesai  = true
+    WHERE id_transaksi = $1 AND status_selesai = false
     RETURNING id_transaksi
   `;
 
@@ -294,7 +294,7 @@ function cleanupOldDetections(req, res) {
     WHERE id_transaksi IN (
       SELECT ss.id_transaksi
       FROM service_sessions ss
-      WHERE ss.status_selesai = 1
+      WHERE ss.status_selesai = true
         AND ss.waktu_selesai < NOW() - ($1 || ' days')::interval
     )
   `;

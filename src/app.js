@@ -23,11 +23,13 @@ app.use(cors(
 ));
 app.use(express.json());
 
+const authMiddleware = require("./middleware/authMiddleware");
+
 app.use("/api/auth", authRoutes);
-app.use("/api/dashboard", dashboardRoutes);
-app.use("/api/activity-logs", activityLogsRoutes);
-app.use("/api/teller-accounts", tellerAccountsRoutes);
-app.use("/api/monitoring", monitoringRoutes);
-app.use("/api/laporan", laporanRoutes);
+app.use("/api/dashboard", authMiddleware, dashboardRoutes);
+app.use("/api/activity-logs", authMiddleware, activityLogsRoutes);
+app.use("/api/teller-accounts", authMiddleware, tellerAccountsRoutes);
+app.use("/api/monitoring", authMiddleware, monitoringRoutes);
+app.use("/api/laporan", authMiddleware, laporanRoutes);
 
 module.exports = app;

@@ -10,6 +10,7 @@
  */
 
 const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
 const db = require("../config/db");
 
 exports.login = (req, res) => {
@@ -72,8 +73,16 @@ exports.login = (req, res) => {
           return res.status(401).json({ message: "Username/email atau password salah." });
         }
 
+        // Generate JWT token
+        const token = jwt.sign(
+          { id: user.id_user, role: user.role, username: user.username },
+          process.env.JWT_SECRET || "supersecret123",
+          { expiresIn: "1d" } // Token berlaku 1 hari
+        );
+
         return res.json({
           message: "Login berhasil.",
+          token, // Kembalikan token
           data: {
             id: user.id_user,
             nama: user.nama,
@@ -102,8 +111,16 @@ exports.login = (req, res) => {
         }
       });
 
+      // Generate JWT token
+      const token = jwt.sign(
+        { id: user.id_user, role: user.role, username: user.username },
+        process.env.JWT_SECRET || "supersecret123",
+        { expiresIn: "1d" } // Token berlaku 1 hari
+      );
+
       return res.json({
         message: "Login berhasil.",
+        token, // Kembalikan token
         data: {
           id: user.id_user,
           nama: user.nama,

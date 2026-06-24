@@ -14,7 +14,7 @@ app.use(cors(
     {
         origin: [
             "http://localhost:3000",
-            "https://nama-frontend-anda.onrender.com",
+            "https://sfms-ai.vercel.app",
             'http://localhost:3000',
             'http://127.0.0.1:3000'
         ],

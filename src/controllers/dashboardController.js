@@ -46,12 +46,12 @@ exports.getStats = (req, res) => {
   const qSesi = `
     SELECT COUNT(*) AS val
     FROM service_sessions
-    WHERE waktu_selesai::date = CURRENT_DATE AND status_selesai = 1
+    WHERE waktu_selesai::date = CURRENT_DATE AND status_selesai = true
   `;
   const qDurasi = `
     SELECT AVG(durasi_layanan) AS val
     FROM service_sessions
-    WHERE waktu_selesai::date = CURRENT_DATE AND status_selesai = 1
+    WHERE waktu_selesai::date = CURRENT_DATE AND status_selesai = true
   `;
   const qSmile = `
     SELECT COALESCE(

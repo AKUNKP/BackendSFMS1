@@ -18,8 +18,30 @@
 const bcrypt = require("bcryptjs");
 const db = require("../config/db");
 
-const MIN_PASSWORD_LENGTH = 6;
 const VALID_ROLES = ["teller", "spv"];
+
+/**
+ * Validasi kekuatan password sesuai standar keamanan:
+ * - Minimal 8 karakter
+ * - Mengandung huruf besar (A-Z)
+ * - Mengandung huruf kecil (a-z)
+ * - Mengandung angka (0-9)
+ * - Mengandung simbol (!@#$%^&* dst)
+ */
+const PASSWORD_RULES = [
+  { regex: /.{8,}/,              message: "minimal 8 karakter" },
+  { regex: /[A-Z]/,             message: "minimal 1 huruf besar" },
+  { regex: /[a-z]/,             message: "minimal 1 huruf kecil" },
+  { regex: /[0-9]/,             message: "minimal 1 angka" },
+  { regex: /[^A-Za-z0-9]/,     message: "minimal 1 simbol (contoh: !@#$%)" },
+];
+
+const validatePasswordStrength = (pwd) => {
+  if (typeof pwd !== "string" || !pwd) return "Password wajib diisi.";
+  const failed = PASSWORD_RULES.filter((r) => !r.regex.test(pwd));
+  if (failed.length === 0) return null; // valid
+  return `Password harus mengandung: ${failed.map((r) => r.message).join(", ")}.`;
+};
 
 /**
  * Normalisasi status ke boolean (PostgreSQL) atau integer (untuk backward compat)
@@ -130,9 +152,8 @@ exports.createTellerAccount = (req, res) => {
   if (!cleanUsername) return res.status(400).json({ message: "Username wajib diisi." });
   if (!cleanEmail)    return res.status(400).json({ message: "Email wajib diisi." });
 
-  if (typeof password !== "string" || password.trim().length < MIN_PASSWORD_LENGTH) {
-    return res.status(400).json({ message: `Password minimal ${MIN_PASSWORD_LENGTH} karakter.` });
-  }
+  const pwdError = validatePasswordStrength(password);
+  if (pwdError) return res.status(400).json({ message: pwdError });
 
   const statusBool = normalizeStatusBool(status);
   const statusValue = statusBool === null ? true : statusBool;
@@ -240,8 +261,9 @@ exports.updateTellerAccount = (req, res) => {
   if (hasUsername && !cleanUsername) return res.status(400).json({ message: "Username wajib diisi." });
   if (hasEmail    && !cleanEmail)    return res.status(400).json({ message: "Email wajib diisi." });
 
-  if (hasPassword && password.trim().length < MIN_PASSWORD_LENGTH) {
-    return res.status(400).json({ message: `Password minimal ${MIN_PASSWORD_LENGTH} karakter.` });
+  if (hasPassword) {
+    const pwdError = validatePasswordStrength(password.trim());
+    if (pwdError) return res.status(400).json({ message: pwdError });
   }
 
   if (hasStatus && statusBool === null) {

@@ -96,10 +96,11 @@ exports.getStats = (req, res) => {
       const smilePct = smileTotal > 0 ? Math.round((smileTerdeteksi / smileTotal) * 100) : 0;
 
       const smileNote = smileTotal === 0
-        ? "Belum ada sesi hari ini"
-        : smilePct >= 70 ? `${smilePct}% sesi dengan senyum baik`
-        : smilePct >= 40 ? `${smilePct}% sesi — perlu perhatian`
-        : `Hanya ${smilePct}% sesi senyum terdeteksi`;
+        ? "Belum ada log deteksi hari ini"
+        : smilePct >= 70 ? `${smilePct}% sesi senyum terdeteksi dengan baik`
+        : smilePct >= 40 ? `${smilePct}% sesi terdeteksi — perlu perhatian`
+        : smilePct > 0   ? `Hanya ${smilePct}% sesi senyum terdeteksi`
+        : "Belum ada sesi yang terdeteksi hari ini";
 
       const durasiNote = avgDurasi === 0
         ? "Belum ada sesi hari ini"

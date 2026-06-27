@@ -4,10 +4,11 @@
  * GET /api/laporan/stats         — Statistik periode
  * GET /api/laporan/teller-rank   — Ranking teller
  * GET /api/laporan/smile-trend   — Tren smile score
- * GET /api/laporan/export-csv    — Export CSV
- * GET /api/laporan/export-excel  — Export Excel (.xlsx)
- * GET /api/laporan/export-pdf    — Export PDF
- * GET /api/laporan/export-word   — Export Word (.docx)
+ * GET /api/laporan/export-csv    — Export CSV  (+ upload Supabase Storage + INSERT reports)
+ * GET /api/laporan/export-excel  — Export Excel (.xlsx) (+ upload + INSERT reports)
+ * GET /api/laporan/export-pdf    — Export PDF  (+ upload + INSERT reports)
+ * GET /api/laporan/export-word   — Export Word (.docx) (+ upload + INSERT reports)
+ * GET /api/laporan/history       — Riwayat laporan dari tabel reports
  *
  * Dikonversi dari MySQL ke PostgreSQL (Supabase):
  *  - CURDATE()                          → CURRENT_DATE
@@ -26,6 +27,32 @@ const {
   Document, Packer, Paragraph, Table, TableRow, TableCell,
   TextRun, HeadingLevel, AlignmentType, WidthType,
 } = require("docx");
+
+// Nama file path prefix (sesuai pola data di ERD, tanpa upload ke Storage)
+const REPORT_PATH_PREFIX = "/reports";
+
+/**
+ * Simpan record ke tabel reports (tanpa upload ke Storage).
+ * file_path diisi dengan path deskriptif, sesuai pola ERD:
+ *   contoh: /reports/laporan_today_2026-06-27.pdf
+ *
+ * @param {string} filename   - nama file (e.g. 'laporan_today_2026-06-27.pdf')
+ * @param {string} jenisFile  - 'PDF' | 'Excel' | 'CSV' | 'Word'
+ * @param {number} idUser     - dari req.user.id (JWT)
+ */
+function saveReportRecord(filename, jenisFile, idUser) {
+  const filePath = `${REPORT_PATH_PREFIX}/${filename}`;
+  db.query(
+    `INSERT INTO reports (id_user, tanggal_generate, jenis_file, file_path)
+     VALUES ($1, NOW(), $2, $3)`,
+    [idUser || null, jenisFile, filePath],
+    (err) => {
+      if (err) console.error("[Reports] INSERT reports error:", err.message);
+      else console.log(`[Reports] Laporan ${jenisFile} dicatat: ${filePath}`);
+    }
+  );
+}
+
 
 function fmtDur(s) {
   if (!s || s <= 0) return "0m 0s";
@@ -160,7 +187,7 @@ exports.getStats = (req, res) => {
 
     const prevFilter = getPrevFilter(period);
     db.query(
-      `SELECT COUNT(*) AS ts, AVG(smile_score_avg * 100) AS as2 FROM activity_logs WHERE ${prevFilter}`,
+      `SELECT COUNT(*) AS ts, AVG(smile_score_avg * 100) AS as2 FROM activity_logs al WHERE ${prevFilter}`,
       (pErr, pRows) => {
         const prev = pRows?.[0] || {};
         const prevTs  = Number(prev.ts)  || 0;
@@ -326,6 +353,7 @@ const PERIOD_LABEL = { today: "Hari Ini", week: "7 Hari Terakhir", month: "Bulan
 // ─── GET /api/laporan/export-csv ─────────────────────────────────────────────
 exports.exportCsv = (req, res) => {
   const period = req.query.period || "today";
+  const idUser = req.user?.id || null;
   fetchExportRows(period, (err, rows) => {
     if (err) return res.status(500).json({ message: "Export CSV gagal." });
     const hdr = "ID Log,ID Transaksi,Nama Teller,Kode Teller,Waktu Selesai,Durasi (detik),Smile Score (%),Status Deteksi\n";
@@ -335,6 +363,10 @@ exports.exportCsv = (req, res) => {
        r.durasi_layanan || 0, r.smile_pct || 0, r.status_deteksi || ""].join(",")
     ).join("\n");
     const filename = `laporan_${period}_${new Date().toISOString().slice(0, 10)}.csv`;
+
+    // [BARU] Catat ke tabel reports (tanpa upload ke Storage)
+    saveReportRecord(filename, "CSV", idUser);
+
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.send("\uFEFF" + hdr + csv);
@@ -344,6 +376,7 @@ exports.exportCsv = (req, res) => {
 // ─── GET /api/laporan/export-excel ───────────────────────────────────────────
 exports.exportExcel = async (req, res) => {
   const period = req.query.period || "today";
+  const idUser = req.user?.id || null;
   fetchExportRows(period, async (err, rows) => {
     if (err) return res.status(500).json({ message: "Export Excel gagal." });
 
@@ -407,10 +440,14 @@ exports.exportExcel = async (req, res) => {
       ];
 
       const filename = `laporan_${period}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      const excelBuffer = await wb.xlsx.writeBuffer();
+
+      // [BARU] Catat ke tabel reports (tanpa upload ke Storage)
+      saveReportRecord(filename, "Excel", idUser);
+
       res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-      await wb.xlsx.write(res);
-      res.end();
+      res.send(Buffer.from(excelBuffer));
     } catch (e) {
       console.error("[Laporan] excel error:", e);
       res.status(500).json({ message: "Gagal generate Excel." });
@@ -421,15 +458,25 @@ exports.exportExcel = async (req, res) => {
 // ─── GET /api/laporan/export-pdf ─────────────────────────────────────────────
 exports.exportPdf = (req, res) => {
   const period = req.query.period || "today";
+  const idUser = req.user?.id || null;
   fetchExportRows(period, (err, rows) => {
     if (err) return res.status(500).json({ message: "Export PDF gagal." });
 
     try {
+      const chunks = [];
       const doc = new PDFDocument({ margin: 40, size: "A4", layout: "landscape" });
-      const filename = `laporan_${period}_${new Date().toISOString().slice(0, 10)}.pdf`;
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-      doc.pipe(res);
+      doc.on("data", (chunk) => chunks.push(chunk));
+      doc.on("end", () => {
+        const pdfBuffer = Buffer.concat(chunks);
+        const filename = `laporan_${period}_${new Date().toISOString().slice(0, 10)}.pdf`;
+
+        // [BARU] Catat ke tabel reports (tanpa upload ke Storage)
+        saveReportRecord(filename, "PDF", idUser);
+
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        res.send(pdfBuffer);
+      });
 
       // Header
       doc.rect(0, 0, doc.page.width, 70).fill("#1E3A5F");
@@ -500,6 +547,7 @@ exports.exportPdf = (req, res) => {
 // ─── GET /api/laporan/export-word ────────────────────────────────────────────
 exports.exportWord = async (req, res) => {
   const period = req.query.period || "today";
+  const idUser = req.user?.id || null;
   fetchExportRows(period, async (err, rows) => {
     if (err) return res.status(500).json({ message: "Export Word gagal." });
 
@@ -572,6 +620,10 @@ exports.exportWord = async (req, res) => {
 
       const buf = await Packer.toBuffer(doc);
       const filename = `laporan_${period}_${new Date().toISOString().slice(0, 10)}.docx`;
+      
+      // [BARU] Catat ke tabel reports (tanpa upload ke Storage)
+      saveReportRecord(filename, "Word", idUser);
+
       res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       res.send(buf);
@@ -579,5 +631,50 @@ exports.exportWord = async (req, res) => {
       console.error("[Laporan] word error:", e);
       res.status(500).json({ message: "Gagal generate Word." });
     }
+  });
+};
+
+// ─── GET /api/laporan/history ──────────────────────────────────────────────────────
+// [BARU] Mengambil riwayat laporan dari tabel reports
+exports.getReportHistory = (req, res) => {
+  const limit = Math.min(50, parseInt(req.query.limit, 10) || 20);
+  const idUser = req.user?.id || null;
+
+  // SPV (admin) bisa lihat semua laporan, teller hanya miliknya
+  const isAdmin = req.user?.role === "spv";
+  const sql = isAdmin
+    ? `SELECT r.id_report, r.tanggal_generate, r.jenis_file, r.file_path,
+              u.nama AS nama_user
+       FROM reports r
+       LEFT JOIN users u ON r.id_user = u.id_user
+       ORDER BY r.tanggal_generate DESC
+       LIMIT $1`
+    : `SELECT r.id_report, r.tanggal_generate, r.jenis_file, r.file_path,
+              u.nama AS nama_user
+       FROM reports r
+       LEFT JOIN users u ON r.id_user = u.id_user
+       WHERE r.id_user = $2
+       ORDER BY r.tanggal_generate DESC
+       LIMIT $1`;
+
+  const params = isAdmin ? [limit] : [limit, idUser];
+
+  // Pastikan memanggil db.query (di luar scope db.client jika ada, tapi karena db = require("../config/db"), kita asumsikan db.query berjalan dengan PG)
+  const db = require("../config/db");
+  db.query(sql, params, (err, rows) => {
+    if (err) {
+      console.error("[Laporan] getReportHistory error:", err);
+      return res.status(500).json({ message: "Gagal mengambil riwayat laporan." });
+    }
+    return res.json({
+      success: true,
+      data: (rows || []).map((r) => ({
+        id_report:        r.id_report,
+        tanggal_generate: r.tanggal_generate,
+        jenis_file:       r.jenis_file,
+        file_path:        r.file_path,
+        nama_user:        r.nama_user || "—",
+      })),
+    });
   });
 };

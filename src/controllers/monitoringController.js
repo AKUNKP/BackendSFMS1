@@ -1,7 +1,8 @@
 /**
  * monitoringController.js — Controller for AI Monitoring with Supabase PostgreSQL.
  *
- * Manages service_sessions, smile_detections, and activity_logs tables.
+ * Manages service_sessions, smile_detections, activity_logs,
+ * ai_insights, dan session_insight tables.
  *
  * Dikonversi dari MySQL ke PostgreSQL (Supabase):
  *  - INSERT ... → tambah RETURNING untuk mendapatkan insertId
@@ -14,6 +15,86 @@
  */
 
 const db = require("../config/db");
+
+// ─── Helper: Generate teks insight dari data sesi ──────────────────────────
+/**
+ * Membuat 2 baris insight per sesi:
+ *  1. 'Performa Teller'  — analisis durasi & SLA
+ *  2. 'Analisis Senyum'  — analisis smile score & kategori
+ *
+ * Kemudian INSERT ke ai_insights dan session_insight.
+ */
+function generateAndSaveInsight(idTransaksi, durasiLayanan, smileAvg, statusDeteksi, namaTeller) {
+  // ── Insight 1: Performa Teller ──────────────────────────────────────────
+  const durasiMenit = Math.round(durasiLayanan / 60);
+  let hasilPerforma;
+  if (durasiLayanan === 0) {
+    hasilPerforma = `${namaTeller} menyelesaikan sesi tanpa durasi tercatat.`;
+  } else if (durasiLayanan <= 300) {
+    hasilPerforma = `${namaTeller} menyelesaikan layanan dalam ${durasiMenit} menit — dalam batas SLA 5 menit.`;
+  } else {
+    hasilPerforma = `${namaTeller} melebihi SLA dengan durasi ${durasiMenit} menit. Evaluasi alur layanan disarankan.`;
+  }
+  const inputPerforma = `Sesi #${idTransaksi} | Durasi: ${durasiLayanan}s | Status SLA: ${durasiLayanan <= 300 ? "Lulus" : "Melanggar"}`;
+
+  // ── Insight 2: Analisis Senyum ──────────────────────────────────────────
+  const smilePct = Math.round(smileAvg * 100);
+  let hasilSenyum;
+  if (statusDeteksi === "Terdeteksi") {
+    hasilSenyum = `Ekspresi positif terdeteksi pada sesi ini. Smile score rata-rata ${smilePct}% — kualitas interaksi baik.`;
+  } else if (statusDeteksi === "Kurang") {
+    hasilSenyum = `Smile score ${smilePct}% pada sesi ini masih di bawah standar. Disarankan coaching untuk meningkatkan ekspresi layanan.`;
+  } else if (statusDeteksi === "Tidak Senyum") {
+    hasilSenyum = `Tidak terdeteksi senyum yang memadai pada sesi ini (score ${smilePct}%). Perlu perhatian segera.`;
+  } else {
+    hasilSenyum = `Wajah tidak terdeteksi dengan baik pada sesi ini. Pastikan pencahayaan dan posisi kamera optimal.`;
+  }
+  const inputSenyum = `Sesi #${idTransaksi} | Smile Score: ${smilePct}% | Status: ${statusDeteksi}`;
+
+  // ── INSERT ke ai_insights (Performa Teller) ────────────────────────────
+  const insightQuery1 = `
+    INSERT INTO ai_insights (tipe_insight, hasil_insight, input_summary, tanggal_generate)
+    VALUES ($1, $2, $3, NOW())
+    RETURNING id_insight
+  `;
+
+  db.query(insightQuery1, ["Performa Teller", hasilPerforma, inputPerforma], (err1, rows1) => {
+    if (err1) {
+      console.error("[Monitoring] INSERT ai_insights (Performa) error:", err1.message);
+      return;
+    }
+    const idInsight1 = rows1?.[0]?.id_insight;
+    if (idInsight1) {
+      db.query(
+        "INSERT INTO session_insight (id_transaksi, id_insight) VALUES ($1, $2)",
+        [idTransaksi, idInsight1],
+        (err) => { if (err) console.error("[Monitoring] INSERT session_insight (Performa) error:", err.message); }
+      );
+    }
+  });
+
+  // ── INSERT ke ai_insights (Analisis Senyum) ───────────────────────────
+  const insightQuery2 = `
+    INSERT INTO ai_insights (tipe_insight, hasil_insight, input_summary, tanggal_generate)
+    VALUES ($1, $2, $3, NOW())
+    RETURNING id_insight
+  `;
+
+  db.query(insightQuery2, ["Analisis Senyum", hasilSenyum, inputSenyum], (err2, rows2) => {
+    if (err2) {
+      console.error("[Monitoring] INSERT ai_insights (Senyum) error:", err2.message);
+      return;
+    }
+    const idInsight2 = rows2?.[0]?.id_insight;
+    if (idInsight2) {
+      db.query(
+        "INSERT INTO session_insight (id_transaksi, id_insight) VALUES ($1, $2)",
+        [idTransaksi, idInsight2],
+        (err) => { if (err) console.error("[Monitoring] INSERT session_insight (Senyum) error:", err.message); }
+      );
+    }
+  });
+}
 
 /**
  * POST /api/monitoring/session/start
@@ -63,6 +144,7 @@ function startSession(req, res) {
  *
  * Stop a monitoring session. Updates service_sessions with end time and duration.
  * Also creates an activity_logs entry with the average smile score.
+ * [BARU] Generates ai_insights and session_insight records automatically.
  *
  * Body: { id_transaksi: number }
  */
@@ -77,7 +159,6 @@ function stopSession(req, res) {
   }
 
   // 1. Update service_sessions
-  // PostgreSQL: EXTRACT(EPOCH FROM ...) untuk menghitung selisih detik
   const updateQuery = `
     UPDATE service_sessions
     SET waktu_selesai   = NOW(),
@@ -126,15 +207,18 @@ function stopSession(req, res) {
 
       // 3. Get session info for activity_logs
       const sessionQuery = `
-        SELECT id_teller, durasi_layanan
-        FROM service_sessions
-        WHERE id_transaksi = $1
+        SELECT ss.id_teller, ss.durasi_layanan, u.nama
+        FROM service_sessions ss
+        JOIN tellers t ON ss.id_teller = t.id_teller
+        JOIN users u ON t.id_user = u.id_user
+        WHERE ss.id_transaksi = $1
       `;
 
       db.query(sessionQuery, [id_transaksi], (sessionErr, sessionRows) => {
         const session = sessionRows?.[0];
         const idTeller = session?.id_teller;
         const durasiLayanan = Number(session?.durasi_layanan) || 0;
+        const namaTeller = session?.nama || "Teller";
 
         // 4. Insert activity_logs
         const logQuery = `
@@ -151,6 +235,9 @@ function stopSession(req, res) {
             }
           }
         );
+
+        // 5. [BARU] Generate & simpan ai_insights + session_insight
+        generateAndSaveInsight(id_transaksi, durasiLayanan, smileAvg, statusDeteksi, namaTeller);
 
         return res.json({
           success: true,
@@ -212,7 +299,6 @@ function saveSmileDetection(req, res) {
 function getSession(req, res) {
   const { id } = req.params;
 
-  // EXTRACT(EPOCH FROM ...) untuk durasi live dalam detik
   const query = `
     SELECT
       ss.id_transaksi,
@@ -268,15 +354,38 @@ function getTellerIdByUserId(req, res) {
 }
 
 /**
+ * GET /api/monitoring/session/:id/insights
+ * [BARU] Mengambil insight yang terhubung ke suatu sesi (via session_insight).
+ */
+function getSessionInsights(req, res) {
+  const { id } = req.params;
+
+  const query = `
+    SELECT
+      ai.id_insight,
+      ai.tipe_insight,
+      ai.hasil_insight,
+      ai.input_summary,
+      ai.tanggal_generate
+    FROM session_insight si
+    JOIN ai_insights ai ON si.id_insight = ai.id_insight
+    WHERE si.id_transaksi = $1
+    ORDER BY ai.tanggal_generate DESC
+  `;
+
+  db.query(query, [id], (err, rows) => {
+    if (err) {
+      return res.status(500).json({ success: false, message: "Gagal mengambil insight sesi." });
+    }
+    return res.json({ success: true, data: rows || [] });
+  });
+}
+
+/**
  * DELETE /api/monitoring/cleanup
  *
  * Hapus data smile_detections lama untuk menjaga DB tidak penuh.
  * Default: hapus data lebih dari 30 hari.
- *
- * Query: { days: number } — default 30
- *
- * PostgreSQL: tidak ada DELETE ... JOIN syntax.
- * Gunakan subquery: DELETE FROM sd WHERE sd.id IN (SELECT ... FROM ... JOIN ...)
  */
 function cleanupOldDetections(req, res) {
   const days = parseInt(req.query.days, 10) || 30;
@@ -288,7 +397,6 @@ function cleanupOldDetections(req, res) {
     });
   }
 
-  // PostgreSQL: gunakan subquery karena tidak ada DELETE ... JOIN
   const deleteDetectionsQuery = `
     DELETE FROM smile_detections
     WHERE id_transaksi IN (
@@ -323,5 +431,6 @@ module.exports = {
   saveSmileDetection,
   getSession,
   getTellerIdByUserId,
+  getSessionInsights,
   cleanupOldDetections,
 };

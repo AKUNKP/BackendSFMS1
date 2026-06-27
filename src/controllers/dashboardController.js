@@ -4,7 +4,8 @@
  * GET /api/dashboard/stats         — KPI cards (hari ini)
  * GET /api/dashboard/chart         — Chart data (?period=day|week|month|year)
  * GET /api/dashboard/chart-tellers — Daftar teller untuk chart filter
- * GET /api/dashboard/insights      — AI insights dari 7 hari terakhir
+ * GET /api/dashboard/insights      — AI insights dari 7 hari terakhir (+ simpan ke DB)
+ * GET /api/dashboard/insight-history — Riwayat 10 ai_insights terbaru dari DB
  *
  * Dikonversi dari MySQL ke PostgreSQL (Supabase):
  *  - CURDATE()                            → CURRENT_DATE
@@ -429,6 +430,20 @@ exports.getInsights = (req, res) => {
         summary = "Kualitas senyum teller perlu ditingkatkan. Lakukan coaching rutin.";
       }
 
+      // ── [BARU] Simpan Ringkasan Harian ke ai_insights ─────────────────────
+      const hasilInsight = `${summary} | Operasional: ${operational} | Interaksi: ${interaction}`;
+      const inputSummary = `Total: ${total} sesi | Smile: ${smilePct}% | Durasi rata-rata: ${Math.round(avgDurasi / 60)} menit`;
+
+      db.query(
+        `INSERT INTO ai_insights (tipe_insight, hasil_insight, input_summary, tanggal_generate)
+         VALUES ($1, $2, $3, NOW())`,
+        ["Ringkasan Harian", hasilInsight, inputSummary],
+        (insErr) => {
+          if (insErr) console.error("[Dashboard] INSERT ai_insights error:", insErr.message);
+        }
+      );
+      // ── [END BARU] ────────────────────────────────────────────────────────
+
       res.json({
         success: true,
         operational,
@@ -450,3 +465,89 @@ exports.getInsights = (req, res) => {
     });
   });
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/dashboard/insight-history
+// [BARU] Membaca 10 ai_insights terbaru dari database
+// ─────────────────────────────────────────────────────────────────────────────
+exports.getInsightHistory = (req, res) => {
+  const limit = Math.min(50, parseInt(req.query.limit, 10) || 10);
+
+  const sql = `
+    SELECT id_insight, tipe_insight, hasil_insight, input_summary, tanggal_generate
+    FROM ai_insights
+    ORDER BY tanggal_generate DESC
+    LIMIT $1
+  `;
+
+  db.query(sql, [limit], (err, rows) => {
+    if (err) {
+      console.error("[Dashboard] getInsightHistory error:", err);
+      return res.status(500).json({ success: false, message: "Gagal mengambil riwayat insight." });
+    }
+    return res.json({ success: true, data: rows || [] });
+  });
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// generateDailySummaryInsight
+// [BARU] Dipanggil oleh cron job setiap hari jam 18:00
+// Menghitung ringkasan hari ini dan menyimpannya ke ai_insights
+// ─────────────────────────────────────────────────────────────────────────────
+function generateDailySummaryInsight() {
+  const sql = `
+    SELECT
+      COUNT(*)                                                               AS total,
+      SUM(CASE WHEN status_deteksi = 'Terdeteksi' THEN 1 ELSE 0 END)        AS terdeteksi,
+      AVG(smile_score_avg)                                                   AS avg_smile,
+      AVG(durasi_layanan)                                                    AS avg_durasi,
+      SUM(CASE WHEN durasi_layanan > 300 THEN 1 ELSE 0 END)                 AS pelanggaran_sla
+    FROM activity_logs
+    WHERE waktu_selesai::date = CURRENT_DATE
+  `;
+
+  db.query(sql, (err, rows) => {
+    if (err) {
+      console.error("[Cron 18:00] Query error:", err.message);
+      return;
+    }
+
+    const r = rows?.[0];
+    const total = Number(r?.total) || 0;
+
+    if (total === 0) {
+      console.log("[Cron 18:00] Tidak ada sesi hari ini, skip generate insight.");
+      return;
+    }
+
+    const terdeteksi = Number(r?.terdeteksi) || 0;
+    const avgSmile = Number(r?.avg_smile) || 0;
+    const avgDurasi = Number(r?.avg_durasi) || 0;
+    const smilePct = Math.round((terdeteksi / total) * 100);
+    const pelanggaran = Number(r?.pelanggaran_sla) || 0;
+
+    const hasilInsight =
+      `Ringkasan harian per 18:00 WIB: Total ${total} sesi selesai hari ini. ` +
+      `Smile score rata-rata ${Math.round(avgSmile * 100)}%, ` +
+      `${smilePct}% sesi senyum terdeteksi. ` +
+      `Rata-rata durasi layanan ${Math.round(avgDurasi / 60)} menit. ` +
+      (pelanggaran > 0 ? `${pelanggaran} sesi melebihi SLA 5 menit.` : `Semua sesi dalam SLA.`);
+
+    const inputSummary = `Harian | Total: ${total} | Smile: ${smilePct}% | Avg Durasi: ${Math.round(avgDurasi / 60)}m | Pelanggaran SLA: ${pelanggaran}`;
+
+    db.query(
+      `INSERT INTO ai_insights (tipe_insight, hasil_insight, input_summary, tanggal_generate)
+       VALUES ($1, $2, $3, NOW())`,
+      ["Ringkasan Harian", hasilInsight, inputSummary],
+      (insErr) => {
+        if (insErr) {
+          console.error("[Cron 18:00] INSERT ai_insights error:", insErr.message);
+        } else {
+          console.log("[Cron 18:00] Ringkasan harian berhasil disimpan ke ai_insights.");
+        }
+      }
+    );
+  });
+}
+
+exports.generateDailySummaryInsight = generateDailySummaryInsight;

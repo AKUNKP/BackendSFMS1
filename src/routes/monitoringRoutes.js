@@ -9,6 +9,7 @@ const {
   saveSmileDetection,
   getSession,
   getTellerIdByUserId,
+  getSessionInsights,
   cleanupOldDetections,
 } = require("../controllers/monitoringController");
 
@@ -23,6 +24,9 @@ router.post("/smile", saveSmileDetection);
 
 // Session info
 router.get("/session/:id", getSession);
+
+// [BARU] Insights per sesi (via session_insight)
+router.get("/session/:id/insights", getSessionInsights);
 
 // Teller ID lookup
 router.get("/teller-id/:userId", getTellerIdByUserId);

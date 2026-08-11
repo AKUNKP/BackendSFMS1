@@ -62,10 +62,20 @@ exports.getStats = (req, res) => {
   `;
   const qTeller = `
     SELECT
-      COUNT(DISTINCT ss.id_teller) AS aktif,
+      COUNT(DISTINCT ss.id_petugas) AS aktif,
       (SELECT COUNT(*) FROM users WHERE role = 'teller' AND status_aktif = true) AS total
     FROM service_sessions ss
     WHERE ss.waktu_mulai::date = CURRENT_DATE
+  `;
+  const qCS = `
+    SELECT
+      COUNT(DISTINCT ss.id_petugas) AS aktif,
+      (SELECT COUNT(*) FROM users WHERE role = 'cs' AND status_aktif = true) AS total
+    FROM service_sessions ss
+    JOIN petugas t ON ss.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user    = u.id_user
+    WHERE ss.waktu_mulai::date = CURRENT_DATE
+      AND u.role = 'cs'
   `;
   const qSmileStatus = `
     SELECT
@@ -77,7 +87,7 @@ exports.getStats = (req, res) => {
 
   const results = {};
   let done = 0;
-  const queries = { qSesi, qDurasi, qSmile, qTeller, qSmileStatus };
+  const queries = { qSesi, qDurasi, qSmile, qTeller, qSmileStatus, qCS };
   const keys = Object.keys(queries);
 
   keys.forEach((key) => {
@@ -91,6 +101,8 @@ exports.getStats = (req, res) => {
       const avgSmile    = Number(results.qSmile?.val)             || 0;
       const tellerAktif = Number(results.qTeller?.aktif)          || 0;
       const tellerTotal = Number(results.qTeller?.total)          || 0;
+      const csAktif     = Number(results.qCS?.aktif)              || 0;
+      const csTotal     = Number(results.qCS?.total)              || 0;
       const smileTerdeteksi = Number(results.qSmileStatus?.terdeteksi) || 0;
       const smileTotal      = Number(results.qSmileStatus?.total)      || 0;
 
@@ -114,12 +126,17 @@ exports.getStats = (req, res) => {
         avgSmile: avgSmile > 0 ? `${Math.round(avgSmile * 100)}%` : "0%",
         tellerAktif,
         tellerTotal,
+        csAktif,
+        csTotal,
         sesiNote: totalSesi === 0 ? "Belum ada sesi hari ini" : `${totalSesi} sesi selesai`,
         durasiNote,
         smileNote,
         tellerNote: tellerTotal > 0
           ? `${tellerTotal - tellerAktif} teller belum melayani`
           : "Data teller tidak tersedia",
+        csNote: csTotal > 0
+          ? `${csTotal - csAktif} CS belum melayani`
+          : "Data CS tidak tersedia",
       });
     });
   });
@@ -128,24 +145,47 @@ exports.getStats = (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/dashboard/chart?period=day|week|month|year
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/dashboard/chart?period=day|week|month|year&role=teller|cs&tellerId=...
+// ─────────────────────────────────────────────────────────────────────────────
 exports.getChart = (req, res) => {
   const period = req.query.period || "day";
-  const tellerId = parseTellerId(req.query.tellerId);
-  const tellerWhere = tellerId ? " AND id_teller = $1" : "";
-  const tellerParams = tellerId ? [tellerId] : [];
+  const tellerId = parseTellerId(req.query.tellerId || req.query.petugasId);
+  const role = req.query.role; // "teller" | "cs"
 
-  // Step 1: cari tanggal/bulan/tahun terakhir yang ada data
-  const metaSql = `
-    SELECT
-      TO_CHAR(MAX(waktu_selesai), 'YYYY-MM-DD')    AS max_date,
-      EXTRACT(MONTH FROM MAX(waktu_selesai))::int  AS max_month,
-      EXTRACT(YEAR FROM MAX(waktu_selesai))::int   AS max_year
-    FROM activity_logs
-    WHERE waktu_selesai IS NOT NULL${tellerWhere}
+  // Base JOIN untuk filter berdasarkan role user / petugas
+  const joinClause = `
+    JOIN petugas p ON al.id_petugas = p.id_petugas
+    JOIN users u ON p.id_user = u.id_user
   `;
 
-  db.query(metaSql, tellerParams, (err, meta) => {
-    if (err || !meta?.[0]) {
+  let filterWhere = "";
+  let filterParams = [];
+
+  if (tellerId) {
+    filterWhere = " AND al.id_petugas = $1";
+    filterParams = [tellerId];
+  } else if (role) {
+    filterWhere = " AND LOWER(u.role::text) = LOWER($1)";
+    filterParams = [role];
+  }
+
+  // Formula normalisasi smile_score (menangani skala 0..1 dan 0..100)
+  const smileExpr = "AVG(CASE WHEN al.smile_score_avg <= 1 THEN al.smile_score_avg * 100 ELSE al.smile_score_avg END)";
+
+  // Step 1: cari tanggal/bulan/tahun terakhir yang ada data sesuai filter
+  const metaSql = `
+    SELECT
+      TO_CHAR(MAX(al.waktu_selesai), 'YYYY-MM-DD')    AS max_date,
+      EXTRACT(MONTH FROM MAX(al.waktu_selesai))::int  AS max_month,
+      EXTRACT(YEAR FROM MAX(al.waktu_selesai))::int   AS max_year
+    FROM activity_logs al
+    ${joinClause}
+    WHERE al.waktu_selesai IS NOT NULL${filterWhere}
+  `;
+
+  db.query(metaSql, filterParams, (err, meta) => {
+    if (err || !meta?.[0] || !meta[0].max_date) {
       return res.json({ success: true, labels: [], volume: [], smileAvg: [], isEmpty: true });
     }
 
@@ -153,73 +193,78 @@ exports.getChart = (req, res) => {
     const maxMonth = meta[0].max_month || new Date().getMonth() + 1;
     const maxYear  = meta[0].max_year  || new Date().getFullYear();
 
-    // Step 2: pilih SQL berdasarkan period
+    // Helper untuk menyusun klausa WHERE filter sekunder dengan offset param
+    const makeFilterWhere = (startIdx) => {
+      if (tellerId) return ` AND al.id_petugas = $${startIdx}`;
+      if (role) return ` AND LOWER(u.role::text) = LOWER($${startIdx})`;
+      return "";
+    };
+
     let sql = "";
     let params = [];
-    let paramIdx = tellerParams.length + 1; // offset untuk $1 jika ada tellerId
-
-    // Helper: buat tellerWhere dengan param index yang tepat
-    const makeTellerWhere = (startIdx) =>
-      tellerId ? ` AND id_teller = $${startIdx}` : "";
 
     if (period === "day") {
-      const tw = makeTellerWhere(2);
+      const fw = makeFilterWhere(2);
       sql = `
         SELECT
-          LPAD(EXTRACT(HOUR FROM waktu_selesai)::text, 2, '0') || ':00' AS label,
+          LPAD(EXTRACT(HOUR FROM al.waktu_selesai)::text, 2, '0') || ':00' AS label,
           COUNT(*) AS volume,
-          AVG(smile_score_avg * 100) AS smile_avg
-        FROM activity_logs
-        WHERE waktu_selesai::date = $1${tw}
-        GROUP BY EXTRACT(HOUR FROM waktu_selesai)
-        ORDER BY EXTRACT(HOUR FROM waktu_selesai)
+          ${smileExpr} AS smile_avg
+        FROM activity_logs al
+        ${joinClause}
+        WHERE al.waktu_selesai::date = $1${fw}
+        GROUP BY EXTRACT(HOUR FROM al.waktu_selesai)
+        ORDER BY EXTRACT(HOUR FROM al.waktu_selesai)
       `;
-      params = [maxDate, ...(tellerId ? [tellerId] : [])];
+      params = [maxDate, ...filterParams];
 
     } else if (period === "week") {
-      const tw = makeTellerWhere(3);
+      const fw = makeFilterWhere(3);
       sql = `
         SELECT
-          TO_CHAR(waktu_selesai::date, 'DD/MM') AS label,
+          TO_CHAR(al.waktu_selesai::date, 'DD/MM') AS label,
           COUNT(*) AS volume,
-          AVG(smile_score_avg * 100) AS smile_avg
-        FROM activity_logs
-        WHERE waktu_selesai::date >= ($1::date - INTERVAL '6 days')
-          AND waktu_selesai::date <= $2::date${tw}
-        GROUP BY waktu_selesai::date
-        ORDER BY waktu_selesai::date
+          ${smileExpr} AS smile_avg
+        FROM activity_logs al
+        ${joinClause}
+        WHERE al.waktu_selesai::date >= ($1::date - INTERVAL '6 days')
+          AND al.waktu_selesai::date <= $2::date${fw}
+        GROUP BY al.waktu_selesai::date
+        ORDER BY al.waktu_selesai::date
       `;
-      params = [maxDate, maxDate, ...(tellerId ? [tellerId] : [])];
+      params = [maxDate, maxDate, ...filterParams];
 
     } else if (period === "month") {
-      const tw = makeTellerWhere(3);
+      const fw = makeFilterWhere(3);
       sql = `
         SELECT
-          'Mg ' || (EXTRACT(WEEK FROM waktu_selesai) - EXTRACT(WEEK FROM DATE_TRUNC('month', waktu_selesai)) + 1)::int AS label,
+          'Mg ' || (EXTRACT(WEEK FROM al.waktu_selesai) - EXTRACT(WEEK FROM DATE_TRUNC('month', al.waktu_selesai)) + 1)::int AS label,
           COUNT(*) AS volume,
-          AVG(smile_score_avg * 100) AS smile_avg
-        FROM activity_logs
-        WHERE EXTRACT(YEAR FROM waktu_selesai) = $1
-          AND EXTRACT(MONTH FROM waktu_selesai) = $2${tw}
-        GROUP BY EXTRACT(WEEK FROM waktu_selesai), DATE_TRUNC('month', waktu_selesai)
-        ORDER BY EXTRACT(WEEK FROM waktu_selesai)
+          ${smileExpr} AS smile_avg
+        FROM activity_logs al
+        ${joinClause}
+        WHERE EXTRACT(YEAR FROM al.waktu_selesai) = $1
+          AND EXTRACT(MONTH FROM al.waktu_selesai) = $2${fw}
+        GROUP BY EXTRACT(WEEK FROM al.waktu_selesai), DATE_TRUNC('month', al.waktu_selesai)
+        ORDER BY EXTRACT(WEEK FROM al.waktu_selesai)
       `;
-      params = [maxYear, maxMonth, ...(tellerId ? [tellerId] : [])];
+      params = [maxYear, maxMonth, ...filterParams];
 
     } else {
       // year
-      const tw = makeTellerWhere(2);
+      const fw = makeFilterWhere(2);
       sql = `
         SELECT
-          TO_CHAR(DATE_TRUNC('month', waktu_selesai), 'Mon') AS label,
+          TO_CHAR(DATE_TRUNC('month', al.waktu_selesai), 'Mon') AS label,
           COUNT(*) AS volume,
-          AVG(smile_score_avg * 100) AS smile_avg
-        FROM activity_logs
-        WHERE EXTRACT(YEAR FROM waktu_selesai) = $1${tw}
-        GROUP BY DATE_TRUNC('month', waktu_selesai)
-        ORDER BY DATE_TRUNC('month', waktu_selesai)
+          ${smileExpr} AS smile_avg
+        FROM activity_logs al
+        ${joinClause}
+        WHERE EXTRACT(YEAR FROM al.waktu_selesai) = $1${fw}
+        GROUP BY DATE_TRUNC('month', al.waktu_selesai)
+        ORDER BY DATE_TRUNC('month', al.waktu_selesai)
       `;
-      params = [maxYear, ...(tellerId ? [tellerId] : [])];
+      params = [maxYear, ...filterParams];
     }
 
     db.query(sql, params, (err2, rows) => {
@@ -249,29 +294,33 @@ exports.getChart = (req, res) => {
 exports.getChartTellers = (req, res) => {
   const sql = `
     SELECT
-      t.id_teller,
-      t.kode_teller,
-      u.nama
-    FROM tellers t
+      t.id_petugas,
+      t.kode_petugas,
+      u.nama,
+      u.role
+    FROM petugas t
     INNER JOIN users u ON t.id_user = u.id_user
-    WHERE u.role = 'teller'
+    WHERE u.role IN ('teller', 'cs')
       AND u.status_aktif = true
       AND t.status_aktif = true
-    ORDER BY u.nama ASC, t.kode_teller ASC
+    ORDER BY u.role ASC, u.nama ASC, t.kode_petugas ASC
   `;
 
   db.query(sql, (err, rows) => {
     if (err) {
       console.error("[Dashboard] chart tellers error:", err);
-      return res.status(500).json({ success: false, message: "Gagal mengambil data teller." });
+      return res.status(500).json({ success: false, message: "Gagal mengambil data petugas." });
     }
 
     res.json({
       success: true,
       data: rows.map((row) => ({
-        id_teller: row.id_teller,
-        kode_teller: row.kode_teller,
-        nama: row.nama,
+        id_teller:    row.id_petugas,
+        id_petugas:   row.id_petugas,
+        kode_teller:  row.kode_petugas,
+        kode_petugas: row.kode_petugas,
+        nama:         row.nama,
+        role:         row.role,
       })),
     });
   });
@@ -312,18 +361,20 @@ exports.getInsights = (req, res) => {
     LIMIT 1
   `;
 
-  // Query 4: Rata-rata smile per teller (7 hari, min 1 sesi)
+  // Query 4: Rata-rata smile per teller & CS (7 hari, min 1 sesi)
   const qTellers = `
     SELECT
       u.nama,
+      u.role,
       AVG(al.smile_score_avg) AS avg_smile,
       COUNT(*)                AS sesi
     FROM activity_logs al
-    LEFT JOIN tellers t ON al.id_teller = t.id_teller
-    LEFT JOIN users   u ON t.id_user    = u.id_user
+    LEFT JOIN petugas t ON al.id_petugas = t.id_petugas
+    LEFT JOIN users   u ON t.id_user     = u.id_user
     WHERE al.waktu_selesai >= NOW() - INTERVAL '7 days'
       AND u.nama IS NOT NULL
-    GROUP BY al.id_teller, u.nama
+      AND u.role IN ('teller', 'cs')
+    GROUP BY al.id_petugas, u.nama, u.role
     HAVING COUNT(*) >= 1
     ORDER BY avg_smile DESC
   `;
@@ -400,34 +451,39 @@ exports.getInsights = (req, res) => {
 
       // Teks insight interaksi
       let interaction;
+      const roleLabel = (r) => r === "cs" ? "CS" : "Teller";
       if (smilePct >= 70) {
         interaction = `Kualitas interaksi sangat baik — ${smilePct}% sesi menunjukkan senyum terdeteksi dalam 7 hari.`;
-        if (bestTeller) interaction += ` Teller terbaik: ${bestTeller.nama} (${Math.round(Number(bestTeller.avg_smile) * 100)}%).`;
+        if (bestTeller) {
+          const best = bestTeller;
+          interaction += ` ${roleLabel(best.role)} terbaik: ${best.nama} (${Math.round(Number(best.avg_smile) * 100)}%).`;
+        }
       } else if (smilePct >= 40) {
-        interaction = `Kualitas interaksi cukup — ${smilePct}% sesi senyum terdeteksi. Disarankan coaching untuk teller dengan skor rendah.`;
+        interaction = `Kualitas interaksi cukup — ${smilePct}% sesi senyum terdeteksi. Disarankan coaching untuk Teller/CS dengan skor rendah.`;
       } else {
-        interaction = `Perhatian: hanya ${smilePct}% sesi menunjukkan senyum dalam 7 hari. Segera lakukan evaluasi standar layanan.`;
+        interaction = `Perhatian: hanya ${smilePct}% sesi menunjukkan senyum dalam 7 hari. Segera lakukan evaluasi standar layanan Teller & CS.`;
       }
 
-      // Teller perlu coaching
+      // Teller/CS perlu coaching
       let worstTellerText = null;
       if (worstTeller && worstTeller.avg_smile !== null) {
         const worstPct = Math.round(Number(worstTeller.avg_smile) * 100);
-        worstTellerText = `${worstTeller.nama} — smile score ${worstPct}% (${worstTeller.sesi} sesi)`;
+        const wRole = roleLabel(worstTeller.role);
+        worstTellerText = `${wRole} ${worstTeller.nama} — smile score ${worstPct}% (${worstTeller.sesi} sesi)`;
       }
 
       // Ringkasan satu kalimat
       let summary;
       if (smilePct >= 70 && avgDurasi <= 300) {
-        summary = "Performa layanan minggu ini sangat baik. Pertahankan standar yang ada.";
+        summary = "Performa layanan Teller & CS minggu ini sangat baik. Pertahankan standar yang ada.";
       } else if (smilePct >= 40 && avgDurasi <= 300) {
-        summary = "Performa layanan cukup baik. Ada ruang untuk peningkatan kualitas interaksi.";
+        summary = "Performa layanan cukup baik. Ada ruang untuk peningkatan kualitas interaksi Teller & CS.";
       } else if (avgDurasi > 300 && smilePct < 40) {
-        summary = "Performa perlu perhatian serius: durasi dan kualitas senyum di bawah standar.";
+        summary = "Performa perlu perhatian serius: durasi dan kualitas senyum Teller/CS di bawah standar.";
       } else if (avgDurasi > 300) {
-        summary = "Durasi layanan melebihi SLA. Evaluasi alur dan efisiensi proses layanan.";
+        summary = "Durasi layanan melebihi SLA. Evaluasi alur dan efisiensi proses layanan Teller & CS.";
       } else {
-        summary = "Kualitas senyum teller perlu ditingkatkan. Lakukan coaching rutin.";
+        summary = "Kualitas senyum Teller/CS perlu ditingkatkan. Lakukan coaching rutin.";
       }
 
       // ── [BARU] Simpan Ringkasan Harian ke ai_insights ─────────────────────

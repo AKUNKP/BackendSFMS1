@@ -40,12 +40,22 @@ const pool = new Pool({
   connectionTimeoutMillis: 10000,
 });
 
-// Verifikasi koneksi saat startup
+// Verifikasi koneksi saat startup & siapkan kolom recording_url jika belum ada
 pool.query("SELECT 1 AS ok", (err) => {
   if (err) {
     console.error("❌ Supabase PostgreSQL Connection Error:", err.message);
   } else {
     console.log("✅ Supabase PostgreSQL Connected");
+    pool.query(
+      "ALTER TABLE service_sessions ADD COLUMN IF NOT EXISTS recording_url TEXT",
+      (alterErr) => {
+        if (alterErr) {
+          console.error("⚠️ Gagal verifikasi kolom recording_url:", alterErr.message);
+        } else {
+          console.log("✅ Kolom recording_url pada service_sessions siap");
+        }
+      }
+    );
   }
 });
 

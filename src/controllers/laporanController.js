@@ -116,31 +116,37 @@ function fetchLaporanData(period, callback) {
     WHERE role = 'teller' AND status_aktif = true
   `;
 
+  const csCountSql = `
+    SELECT COUNT(*) AS jumlah_cs
+    FROM users
+    WHERE role = 'cs' AND status_aktif = true
+  `;
+
   const rankSql = `
     SELECT
-      u.nama, t.kode_teller,
+      u.nama, t.kode_petugas AS kode_teller,
       COUNT(al.id_log)               AS jumlah_sesi,
       AVG(al.smile_score_avg * 100)  AS avg_smile,
       AVG(al.durasi_layanan)         AS avg_durasi,
       SUM(CASE WHEN al.status_deteksi = 'Terdeteksi' THEN 1 ELSE 0 END) AS terdeteksi,
       SUM(CASE WHEN al.durasi_layanan > 300           THEN 1 ELSE 0 END) AS pelanggaran_sla
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
     WHERE ${dateFilter}
-    GROUP BY al.id_teller, u.nama, t.kode_teller
+    GROUP BY al.id_petugas, u.nama, t.kode_petugas
     ORDER BY avg_smile DESC
   `;
 
   let done = 0;
-  let statsRow = null, tellerCount = 0, rankRows = [];
+  let statsRow = null, tellerCount = 0, csCount = 0, rankRows = [];
   let hasError = null;
 
   const check = () => {
     done++;
-    if (done < 3) return;
+    if (done < 4) return;
     if (hasError) return callback(hasError);
-    callback(null, { statsRow, tellerCount, rankRows });
+    callback(null, { statsRow, tellerCount, csCount, rankRows });
   };
 
   db.query(statsSql, (err, rows) => {
@@ -152,6 +158,12 @@ function fetchLaporanData(period, callback) {
   db.query(tellerCountSql, (err, rows) => {
     if (err) { hasError = err; return check(); }
     tellerCount = Number(rows[0]?.jumlah_teller) || 0;
+    check();
+  });
+
+  db.query(csCountSql, (err, rows) => {
+    if (err) { hasError = err; return check(); }
+    csCount = Number(rows[0]?.jumlah_cs) || 0;
     check();
   });
 
@@ -169,7 +181,7 @@ exports.getStats = (req, res) => {
   fetchLaporanData(period, (err, data) => {
     if (err) return res.status(500).json({ message: "Gagal mengambil statistik." });
 
-    const { statsRow: r, tellerCount } = data;
+    const { statsRow: r, tellerCount, csCount } = data;
     const total       = Number(r?.total_sesi)      || 0;
     const terdeteksi  = Number(r?.terdeteksi)      || 0;
     const pelanggaran = Number(r?.pelanggaran_sla) || 0;
@@ -180,7 +192,7 @@ exports.getStats = (req, res) => {
     if (period === "all") {
       return sendStatsResponse(
         res,
-        { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, r, period },
+        { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, csCount, r, period },
         null
       );
     }
@@ -196,7 +208,7 @@ exports.getStats = (req, res) => {
         const deltaSmile = prevAs2 > 0 ? Math.round(((smileAvg - prevAs2) / prevAs2) * 100) : null;
         sendStatsResponse(
           res,
-          { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, r, period },
+          { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, csCount, r, period },
           { deltaSesi, deltaSmile }
         );
       }
@@ -205,7 +217,7 @@ exports.getStats = (req, res) => {
 };
 
 function sendStatsResponse(res, d, delta) {
-  const { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, r, period } = d;
+  const { total, terdeteksi, pelanggaran, smileAvg, avgDur, kurang, tellerCount, csCount, r, period } = d;
   res.json({
     period,
     total_sesi:       total,
@@ -218,6 +230,7 @@ function sendStatsResponse(res, d, delta) {
     kurang,
     pelanggaran_sla:  pelanggaran,
     jumlah_teller:    tellerCount,
+    jumlah_cs:        csCount ?? 0,
     progress_smile:   Math.min(1, smileAvg / 100),
     progress_sla:     total > 0 ? Math.min(1, (total - pelanggaran) / total) : 0,
     progress_senyum:  total > 0 ? Math.min(1, terdeteksi / total) : 0,
@@ -239,21 +252,25 @@ function sendStatsResponse(res, d, delta) {
 // ─── GET /api/laporan/teller-rank ─────────────────────────────────────────────
 exports.getTellerRank = (req, res) => {
   const period = req.query.period || "today";
+  const role   = req.query.role   || "";  // "" | "teller" | "cs"
   const dateFilter = getPeriodFilter(period);
+
+  const conditions = [dateFilter];
+  if (role) conditions.push(`u.role = '${role === "cs" ? "cs" : "teller"}'`);
 
   const sql = `
     SELECT
-      u.nama, t.kode_teller,
+      u.nama, u.role, t.kode_petugas AS kode_teller,
       COUNT(al.id_log)               AS jumlah_sesi,
       AVG(al.smile_score_avg * 100)  AS avg_smile,
       AVG(al.durasi_layanan)         AS avg_durasi,
       SUM(CASE WHEN al.status_deteksi = 'Terdeteksi' THEN 1 ELSE 0 END) AS terdeteksi,
       SUM(CASE WHEN al.durasi_layanan > 300           THEN 1 ELSE 0 END) AS pelanggaran_sla
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
-    WHERE ${dateFilter}
-    GROUP BY al.id_teller, u.nama, t.kode_teller
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
+    WHERE ${conditions.join(" AND ")}
+    GROUP BY al.id_petugas, u.nama, u.role, t.kode_petugas
     ORDER BY avg_smile DESC
   `;
 
@@ -263,6 +280,7 @@ exports.getTellerRank = (req, res) => {
       data: rows.map((r, i) => ({
         rank:            i + 1,
         nama:            r.nama,
+        role:            r.role || "teller",
         kode_teller:     r.kode_teller,
         jumlah_sesi:     Number(r.jumlah_sesi) || 0,
         avg_smile:       Math.round(Number(r.avg_smile) || 0),
@@ -335,13 +353,13 @@ function fetchExportRows(period, callback) {
   const sql = `
     SELECT
       al.id_log, al.id_transaksi,
-      u.nama AS nama_teller, t.kode_teller,
+      u.nama AS nama_teller, t.kode_petugas AS kode_teller,
       al.waktu_selesai, al.durasi_layanan,
       ROUND(al.smile_score_avg * 100) AS smile_pct,
       al.status_deteksi
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
     WHERE ${dateFilter}
     ORDER BY al.waktu_selesai DESC
   `;

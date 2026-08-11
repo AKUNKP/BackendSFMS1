@@ -25,25 +25,33 @@ exports.getActivityLogs = (req, res) => {
   const page    = Math.max(1, parseInt(req.query.page)  || 1);
   const limit   = Math.min(100, parseInt(req.query.limit) || 20);
   const offset  = (page - 1) * limit;
-  const search  = req.query.search  || "";
-  const status  = req.query.status  || "";
+  const search   = req.query.search   || "";
+  const status   = req.query.status   || "";
+  const role     = req.query.role     || "";   // "teller" | "cs" | ""
+  const tellerId = req.query.tellerId || "";   // id_teller spesifik
   const dateFrom = req.query.dateFrom || "";
   const dateTo   = req.query.dateTo   || "";
 
-  const params  = [];
-  const where   = [];
-
-  // Helper untuk PostgreSQL parameterized index
+  const params = [];
+  const where  = [];
   const nextParam = () => `$${params.length + 1}`;
 
   if (search) {
     const p1 = nextParam(); params.push(`%${search}%`);
     const p2 = nextParam(); params.push(`%${search}%`);
-    where.push(`(u.nama ILIKE ${p1} OR t.kode_teller ILIKE ${p2})`);
+    where.push(`(u.nama ILIKE ${p1} OR t.kode_petugas ILIKE ${p2})`);
   }
   if (status) {
     where.push(`al.status_deteksi = ${nextParam()}`);
     params.push(status);
+  }
+  if (role) {
+    where.push(`u.role = ${nextParam()}`);
+    params.push(role);
+  }
+  if (tellerId) {
+    where.push(`al.id_petugas = ${nextParam()}`);
+    params.push(parseInt(tellerId, 10));
   }
   if (dateFrom) {
     where.push(`al.waktu_selesai::date >= ${nextParam()}`);
@@ -59,8 +67,8 @@ exports.getActivityLogs = (req, res) => {
   const countSql = `
     SELECT COUNT(*) AS total
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
     ${whereClause}
   `;
 
@@ -72,15 +80,19 @@ exports.getActivityLogs = (req, res) => {
     SELECT
       al.id_log,
       al.id_transaksi,
+      al.id_petugas,
       al.waktu_selesai,
       al.durasi_layanan,
       al.smile_score_avg,
       al.status_deteksi,
       u.nama           AS nama_teller,
-      t.kode_teller
+      u.role           AS role_petugas,
+      t.kode_petugas   AS kode_teller,
+      ss.recording_url AS recording_url
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
+    LEFT JOIN service_sessions ss ON al.id_transaksi = ss.id_transaksi
     ${whereClause}
     ORDER BY al.waktu_selesai DESC
     LIMIT $${limitIdx} OFFSET $${offsetIdx}
@@ -104,13 +116,17 @@ exports.getActivityLogs = (req, res) => {
         data: rows.map((r) => ({
           id_log:         r.id_log,
           id_transaksi:   r.id_transaksi,
+          id_petugas:     r.id_petugas,
+          id_teller:      r.id_petugas,
           nama_teller:    r.nama_teller,
+          role_petugas:   r.role_petugas || "teller",
           kode_teller:    r.kode_teller,
           waktu_selesai:  r.waktu_selesai,
           durasi_layanan: r.durasi_layanan,
           durasi_fmt:     fmtDur(r.durasi_layanan),
           smile_score:    r.smile_score_avg !== null ? Math.round(Number(r.smile_score_avg) * 100) : null,
           status_deteksi: r.status_deteksi || "—",
+          has_recording:  Boolean(r.recording_url),
         })),
         pagination: {
           page,
@@ -181,8 +197,8 @@ exports.exportCsv = (req, res) => {
       ROUND(al.smile_score_avg * 100) AS smile_score_pct,
       al.status_deteksi
     FROM activity_logs al
-    JOIN tellers t ON al.id_teller = t.id_teller
-    JOIN users u   ON t.id_user    = u.id_user
+    JOIN petugas t ON al.id_petugas = t.id_petugas
+    JOIN users u   ON t.id_user     = u.id_user
     ${whereClause}
     ORDER BY al.waktu_selesai DESC
     LIMIT 5000

@@ -106,18 +106,18 @@ function generateAndSaveInsight(idTransaksi, durasiLayanan, smileAvg, statusDete
  * Returns: { success: true, id_transaksi: number }
  */
 function startSession(req, res) {
-  const { id_teller } = req.body || {};
+  const id_teller = req.body?.id_teller || req.body?.id_petugas;
 
   if (!id_teller) {
     return res.status(400).json({
       success: false,
-      message: "id_teller wajib diisi.",
+      message: "id_petugas / id_teller wajib diisi.",
     });
   }
 
   // PostgreSQL: gunakan RETURNING untuk mendapatkan id yang baru dibuat
   const query = `
-    INSERT INTO service_sessions (id_teller, waktu_mulai, metode_input, status_selesai)
+    INSERT INTO service_sessions (id_petugas, waktu_mulai, metode_input, status_selesai)
     VALUES ($1, NOW(), 'camera', false)
     RETURNING id_transaksi
   `;
@@ -207,28 +207,28 @@ function stopSession(req, res) {
 
       // 3. Get session info for activity_logs
       const sessionQuery = `
-        SELECT ss.id_teller, ss.durasi_layanan, u.nama
+        SELECT ss.id_petugas, ss.durasi_layanan, u.nama
         FROM service_sessions ss
-        JOIN tellers t ON ss.id_teller = t.id_teller
+        JOIN petugas t ON ss.id_petugas = t.id_petugas
         JOIN users u ON t.id_user = u.id_user
         WHERE ss.id_transaksi = $1
       `;
 
       db.query(sessionQuery, [id_transaksi], (sessionErr, sessionRows) => {
         const session = sessionRows?.[0];
-        const idTeller = session?.id_teller;
+        const idPetugas = session?.id_petugas;
         const durasiLayanan = Number(session?.durasi_layanan) || 0;
-        const namaTeller = session?.nama || "Teller";
+        const namaTeller = session?.nama || "Petugas";
 
         // 4. Insert activity_logs
         const logQuery = `
-          INSERT INTO activity_logs (id_transaksi, id_teller, waktu_selesai, durasi_layanan, smile_score_avg, status_deteksi)
+          INSERT INTO activity_logs (id_transaksi, id_petugas, waktu_selesai, durasi_layanan, smile_score_avg, status_deteksi)
           VALUES ($1, $2, NOW(), $3, $4, $5)
         `;
 
         db.query(
           logQuery,
-          [id_transaksi, idTeller, durasiLayanan, smileAvg, statusDeteksi],
+          [id_transaksi, idPetugas, durasiLayanan, smileAvg, statusDeteksi],
           (logErr) => {
             if (logErr) {
               console.error("[Monitoring] activity_logs insert error:", logErr);
@@ -302,7 +302,8 @@ function getSession(req, res) {
   const query = `
     SELECT
       ss.id_transaksi,
-      ss.id_teller,
+      ss.id_petugas AS id_teller,
+      ss.id_petugas,
       ss.waktu_mulai,
       ss.waktu_selesai,
       ss.durasi_layanan,
@@ -310,7 +311,7 @@ function getSession(req, res) {
       EXTRACT(EPOCH FROM (NOW() - ss.waktu_mulai))::int AS durasi_live,
       u.nama AS nama_teller
     FROM service_sessions ss
-    JOIN tellers t ON ss.id_teller = t.id_teller
+    JOIN petugas t ON ss.id_petugas = t.id_petugas
     JOIN users u ON t.id_user = u.id_user
     WHERE ss.id_transaksi = $1
   `;
@@ -333,23 +334,24 @@ function getSession(req, res) {
  *
  * Get teller ID from user ID (needed because frontend stores user.id, not teller.id_teller).
  */
-function getTellerIdByUserId(req, res) {
+function getPetugasIdByUserId(req, res) {
   const { userId } = req.params;
 
   const query = `
-    SELECT id_teller FROM tellers WHERE id_user = $1 AND status_aktif = true LIMIT 1
+    SELECT id_petugas FROM petugas WHERE id_user = $1 AND status_aktif = true LIMIT 1
   `;
 
   db.query(query, [userId], (err, rows) => {
     if (err) {
-      return res.status(500).json({ success: false, message: "Gagal mengambil data teller." });
+      return res.status(500).json({ success: false, message: "Gagal mengambil data petugas." });
     }
 
     if (!rows || rows.length === 0) {
-      return res.status(404).json({ success: false, message: "Teller tidak ditemukan." });
+      return res.status(404).json({ success: false, message: "Petugas tidak ditemukan." });
     }
 
-    return res.json({ success: true, id_teller: rows[0].id_teller });
+    const id = rows[0].id_petugas;
+    return res.json({ success: true, id_teller: id, id_petugas: id });
   });
 }
 
@@ -425,12 +427,136 @@ function cleanupOldDetections(req, res) {
   });
 }
 
+/**
+ * POST /api/monitoring/session/upload-video
+ * Upload file rekaman video sesi ke Supabase Private Storage (Bucket 'SFMS')
+ */
+async function uploadSessionVideo(req, res) {
+  try {
+    const id_transaksi = req.body?.id_transaksi;
+    const file = req.file;
+
+    if (!id_transaksi || !file) {
+      return res.status(400).json({
+        success: false,
+        message: "id_transaksi dan file video wajib diisi.",
+      });
+    }
+
+    const timestamp = Date.now();
+    const filePath = `sessions/session-${id_transaksi}-${timestamp}.webm`;
+
+    const { data: storageData, error: storageError } = await db.client.storage
+      .from("SFMS")
+      .upload(filePath, file.buffer, {
+        contentType: file.mimetype || "video/webm",
+        upsert: true,
+      });
+
+    if (storageError) {
+      console.error("[Monitoring] Supabase storage upload error:", storageError);
+      return res.status(500).json({
+        success: false,
+        message: "Gagal mengunggah video ke Supabase Storage: " + storageError.message,
+      });
+    }
+
+    const updateQuery = "UPDATE service_sessions SET recording_url = $1 WHERE id_transaksi = $2";
+    db.query(updateQuery, [filePath, id_transaksi], (dbErr) => {
+      if (dbErr) {
+        console.error("[Monitoring] UPDATE recording_url error:", dbErr);
+        return res.status(500).json({
+          success: false,
+          message: "Gagal meng-update database dengan path rekaman.",
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: "Video sesi berhasil diunggah ke Supabase Private Storage.",
+        recording_path: filePath,
+      });
+    });
+  } catch (error) {
+    console.error("[Monitoring] uploadSessionVideo unexpected error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Terjadi kesalahan internal server.",
+    });
+  }
+}
+
+/**
+ * GET /api/monitoring/session/:id/video-url
+ * Generate Signed URL (masa berlaku 1 jam) untuk pemutaran video private
+ */
+async function getSessionVideoUrl(req, res) {
+  try {
+    const { id } = req.params;
+
+    db.query("SELECT recording_url FROM service_sessions WHERE id_transaksi = $1", [id], async (err, rows) => {
+      if (err || !rows || rows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Sesi tidak ditemukan.",
+        });
+      }
+
+      const filePath = rows[0].recording_url;
+      if (!filePath) {
+        return res.status(404).json({
+          success: false,
+          message: "Rekaman video belum tersedia untuk sesi ini.",
+        });
+      }
+
+      const { data, error: signedErr } = await db.client.storage
+        .from("SFMS")
+        .createSignedUrl(filePath, 3600);
+
+      if (signedErr || !data?.signedUrl) {
+        console.error("[Monitoring] createSignedUrl error for path:", filePath, signedErr?.message || signedErr);
+        
+        // Coba fallback ke public URL jika bucket publik / signed url gagal
+        const { data: pubData } = db.client.storage.from("SFMS").getPublicUrl(filePath);
+        if (pubData?.publicUrl) {
+          return res.json({
+            success: true,
+            video_url: pubData.publicUrl,
+            expires_in: 3600,
+          });
+        }
+
+        return res.status(400).json({
+          success: false,
+          message: `File video (${filePath}) tidak ditemukan di Supabase Storage: ${signedErr?.message || 'Object not found'}`,
+        });
+      }
+
+      return res.json({
+        success: true,
+        video_url: data.signedUrl,
+        expires_in: 3600,
+      });
+    });
+  } catch (error) {
+    console.error("[Monitoring] getSessionVideoUrl error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Terjadi kesalahan internal server.",
+    });
+  }
+}
+
 module.exports = {
   startSession,
   stopSession,
   saveSmileDetection,
   getSession,
-  getTellerIdByUserId,
+  getPetugasIdByUserId,
+  getTellerIdByUserId: getPetugasIdByUserId,
   getSessionInsights,
   cleanupOldDetections,
+  uploadSessionVideo,
+  getSessionVideoUrl,
 };

@@ -18,7 +18,7 @@
 const bcrypt = require("bcryptjs");
 const db = require("../config/db");
 
-const VALID_ROLES = ["teller", "spv"];
+const VALID_ROLES = ["teller", "spv", "cs"];
 
 /**
  * Validasi kekuatan password sesuai standar keamanan:
@@ -29,11 +29,11 @@ const VALID_ROLES = ["teller", "spv"];
  * - Mengandung simbol (!@#$%^&* dst)
  */
 const PASSWORD_RULES = [
-  { regex: /.{8,}/,              message: "minimal 8 karakter" },
-  { regex: /[A-Z]/,             message: "minimal 1 huruf besar" },
-  { regex: /[a-z]/,             message: "minimal 1 huruf kecil" },
-  { regex: /[0-9]/,             message: "minimal 1 angka" },
-  { regex: /[^A-Za-z0-9]/,     message: "minimal 1 simbol (contoh: !@#$%)" },
+  { regex: /.{8,}/, message: "minimal 8 karakter" },
+  { regex: /[A-Z]/, message: "minimal 1 huruf besar" },
+  { regex: /[a-z]/, message: "minimal 1 huruf kecil" },
+  { regex: /[0-9]/, message: "minimal 1 angka" },
+  { regex: /[^A-Za-z0-9]/, message: "minimal 1 simbol (contoh: !@#$%)" },
 ];
 
 const validatePasswordStrength = (pwd) => {
@@ -71,7 +71,7 @@ exports.getTellerAccounts = (req, res) => {
   const query = `
     SELECT id_user, nama, username, email, role, status_aktif, created_at
     FROM users
-    WHERE role IN ('teller', 'spv')
+    WHERE role IN ('teller', 'spv', 'cs')
     ORDER BY created_at DESC
   `;
 
@@ -90,28 +90,30 @@ exports.getTellerAccounts = (req, res) => {
  */
 exports.syncTellers = (req, res) => {
   const findMissingSql = `
-    SELECT u.id_user, u.nama, u.status_aktif
+    SELECT u.id_user, u.nama, u.status_aktif, u.role
     FROM users u
-    WHERE u.role = 'teller'
+    WHERE u.role IN ('teller', 'cs')
       AND NOT EXISTS (
-        SELECT 1 FROM tellers t WHERE t.id_user = u.id_user
+        SELECT 1 FROM petugas p WHERE p.id_user = u.id_user
       )
   `;
 
   db.query(findMissingSql, (err, missing) => {
-    if (err) return res.status(500).json({ message: "Gagal memeriksa data teller." });
+    if (err) return res.status(500).json({ message: "Gagal memeriksa data petugas." });
     if (!missing || missing.length === 0) {
-      return res.json({ message: "Semua teller sudah tersinkronisasi.", inserted: 0 });
+      return res.json({ message: "Semua petugas sudah tersinkronisasi.", inserted: 0 });
     }
 
     let done = 0;
     let inserted = 0;
 
     missing.forEach((u) => {
-      const kode = `TLR${String(u.id_user).padStart(3, "0")}`;
+      // Teller pakai prefix TLR, CS pakai prefix CS
+      const prefix = u.role === "cs" ? "CS" : "TLR";
+      const kode = `${prefix}${String(u.id_user).padStart(3, "0")}`;
       // ON CONFLICT DO NOTHING menggantikan INSERT IGNORE di MySQL
       db.query(
-        `INSERT INTO tellers (id_user, kode_teller, status_aktif)
+        `INSERT INTO petugas (id_user, kode_petugas, status_aktif)
          VALUES ($1, $2, $3)
          ON CONFLICT (id_user) DO NOTHING`,
         [u.id_user, kode, u.status_aktif],
@@ -120,12 +122,13 @@ exports.syncTellers = (req, res) => {
           done++;
           if (done === missing.length) {
             res.json({
-              message: `Sinkronisasi selesai. ${inserted} teller baru ditambahkan.`,
+              message: `Sinkronisasi selesai. ${inserted} petugas baru ditambahkan.`,
               inserted,
               tellers: missing.map((m) => ({
                 id_user: m.id_user,
                 nama: m.nama,
-                kode: `TLR${String(m.id_user).padStart(3, "0")}`,
+                role: m.role,
+                kode: `${m.role === "cs" ? "CS" : "TLR"}${String(m.id_user).padStart(3, "0")}`,
               })),
             });
           }
@@ -137,20 +140,20 @@ exports.syncTellers = (req, res) => {
 
 exports.createTellerAccount = (req, res) => {
   const { nama, username, email, password, status, role, createdBy } = req.body || {};
-  const cleanUsername  = typeof username === "string" ? username.trim() : "";
-  const cleanNama      = typeof nama     === "string" ? nama.trim()     : "";
-  const cleanEmail     = typeof email    === "string" ? email.trim()    : "";
-  const cleanRole      =
+  const cleanUsername = typeof username === "string" ? username.trim() : "";
+  const cleanNama = typeof nama === "string" ? nama.trim() : "";
+  const cleanEmail = typeof email === "string" ? email.trim() : "";
+  const cleanRole =
     typeof role === "string" && VALID_ROLES.includes(role.trim().toLowerCase())
       ? role.trim().toLowerCase()
       : "teller";
   const createdByNumber = Number(createdBy);
-  const cleanCreatedBy  =
+  const cleanCreatedBy =
     Number.isInteger(createdByNumber) && createdByNumber > 0 ? createdByNumber : null;
 
-  if (!cleanNama)     return res.status(400).json({ message: "Nama wajib diisi." });
+  if (!cleanNama) return res.status(400).json({ message: "Nama wajib diisi." });
   if (!cleanUsername) return res.status(400).json({ message: "Username wajib diisi." });
-  if (!cleanEmail)    return res.status(400).json({ message: "Email wajib diisi." });
+  if (!cleanEmail) return res.status(400).json({ message: "Email wajib diisi." });
 
   const pwdError = validatePasswordStrength(password);
   if (pwdError) return res.status(400).json({ message: pwdError });
@@ -206,14 +209,15 @@ exports.createTellerAccount = (req, res) => {
 
               const newUserId = insertRows[0].id_user;
 
-              // Jika role teller → otomatis buat record di tabel tellers
-              if (cleanRole === "teller") {
-                const kodeTeller = `TLR${String(newUserId).padStart(3, "0")}`;
+              // Jika role teller atau cs → otomatis buat record di tabel petugas
+              if (cleanRole === "teller" || cleanRole === "cs") {
+                const prefix = cleanRole === "cs" ? "CS" : "TLR";
+                const kodeStaff = `${prefix}${String(newUserId).padStart(3, "0")}`;
                 db.query(
-                  "INSERT INTO tellers (id_user, kode_teller, status_aktif) VALUES ($1, $2, $3)",
-                  [newUserId, kodeTeller, statusValue],
+                  "INSERT INTO petugas (id_user, kode_petugas, status_aktif) VALUES ($1, $2, $3)",
+                  [newUserId, kodeStaff, statusValue],
                   (tErr) => {
-                    if (tErr) console.error("[TellerAccounts] gagal auto-create tellers row:", tErr);
+                    if (tErr) console.error("[TellerAccounts] gagal auto-create petugas row:", tErr);
                   }
                 );
               }
@@ -245,21 +249,21 @@ exports.updateTellerAccount = (req, res) => {
   }
 
   const { nama, username, email, password, status, role } = req.body || {};
-  const hasNama     = typeof nama     === "string";
-  const cleanNama   = hasNama     ? nama.trim()     : "";
-  const hasEmail    = typeof email    === "string";
-  const cleanEmail  = hasEmail    ? email.trim()    : "";
+  const hasNama = typeof nama === "string";
+  const cleanNama = hasNama ? nama.trim() : "";
+  const hasEmail = typeof email === "string";
+  const cleanEmail = hasEmail ? email.trim() : "";
   const hasUsername = typeof username === "string";
   const cleanUsername = hasUsername ? username.trim() : "";
   const hasPassword = typeof password === "string" && password.trim().length > 0;
-  const hasStatus   = status !== undefined;
-  const statusBool  = hasStatus ? normalizeStatusBool(status) : null;
-  const hasRole     = typeof role === "string" && VALID_ROLES.includes(role.trim().toLowerCase());
-  const cleanRole   = hasRole ? role.trim().toLowerCase() : null;
+  const hasStatus = status !== undefined;
+  const statusBool = hasStatus ? normalizeStatusBool(status) : null;
+  const hasRole = typeof role === "string" && VALID_ROLES.includes(role.trim().toLowerCase());
+  const cleanRole = hasRole ? role.trim().toLowerCase() : null;
 
-  if (hasNama     && !cleanNama)     return res.status(400).json({ message: "Nama wajib diisi." });
+  if (hasNama && !cleanNama) return res.status(400).json({ message: "Nama wajib diisi." });
   if (hasUsername && !cleanUsername) return res.status(400).json({ message: "Username wajib diisi." });
-  if (hasEmail    && !cleanEmail)    return res.status(400).json({ message: "Email wajib diisi." });
+  if (hasEmail && !cleanEmail) return res.status(400).json({ message: "Email wajib diisi." });
 
   if (hasPassword) {
     const pwdError = validatePasswordStrength(password.trim());
@@ -276,15 +280,15 @@ exports.updateTellerAccount = (req, res) => {
 
   const continueUpdate = (passwordHash) => {
     const updates = [];
-    const values  = [];
+    const values = [];
     const nextIdx = () => values.length + 1;
 
-    if (hasNama)     { updates.push(`nama = $${nextIdx()}`);       values.push(cleanNama); }
-    if (hasUsername) { updates.push(`username = $${nextIdx()}`);   values.push(cleanUsername); }
-    if (hasEmail)    { updates.push(`email = $${nextIdx()}`);      values.push(cleanEmail); }
-    if (hasStatus)   { updates.push(`status_aktif = $${nextIdx()}`); values.push(statusBool); }
-    if (hasRole)     { updates.push(`role = $${nextIdx()}`);       values.push(cleanRole); }
-    if (passwordHash){ updates.push(`password = $${nextIdx()}`);   values.push(passwordHash); }
+    if (hasNama) { updates.push(`nama = $${nextIdx()}`); values.push(cleanNama); }
+    if (hasUsername) { updates.push(`username = $${nextIdx()}`); values.push(cleanUsername); }
+    if (hasEmail) { updates.push(`email = $${nextIdx()}`); values.push(cleanEmail); }
+    if (hasStatus) { updates.push(`status_aktif = $${nextIdx()}`); values.push(statusBool); }
+    if (hasRole) { updates.push(`role = $${nextIdx()}`); values.push(cleanRole); }
+    if (passwordHash) { updates.push(`password = $${nextIdx()}`); values.push(passwordHash); }
 
     values.push(id);
     const query = `UPDATE users SET ${updates.join(", ")} WHERE id_user = $${nextIdx() - 1}`;
